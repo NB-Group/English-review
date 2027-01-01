@@ -4,9 +4,11 @@ import type { Dataset } from '../lib/data'
 import { grade, type Grade } from '../lib/grader'
 import { useProfile } from '../lib/store'
 import { speak } from '../lib/tts'
+import type { SweepMode, SweepScope, SweepState } from '../types'
 
 /** 暴力清扫：任选 方向（英翻中 / 中翻英）× 题型（选择题 / 填空题）。
- *  combo 模式：先英翻中选择题，不会的进中默英。状态存 localStorage。 */
+ *  combo 模式：先英翻中选择题，不会的进中默英。
+ *  按词表顺序出题；进度存在档案里（profile.sweep），随云端同步多端接续。 */
 
 interface SweepItem {
   key: string
@@ -15,49 +17,40 @@ interface SweepItem {
   zh: string
   ipa: string | null
   stars: number
+  senses: { pos: string; zh: string }[]
 }
 
-type Stage = 'setup' | 'run' | 'dictation' | 'done'
-export type SweepMode = 'en2zh-choice' | 'en2zh-fill' | 'zh2en-choice' | 'zh2en-fill' | 'combo'
-type Scope = 'all' | 'word' | 'phrase' | 'unknown'
-
-interface SweepState {
-  stage: Stage
-  mode: SweepMode
-  scope: Scope
-  queue: string[]
-  idx: number
-  total: number
-  right: number
-  wrong: number
-  unsure: number
-  retry: Record<string, number>
-  wrongSet: string[]
-  dictTotal: number
-  dictRight: number
-  dictWrongTotal: number
-}
-
-const STORE_KEY = 'kaogang_sweep_v2'
+const STORE_KEY = 'kaogang_sweep_v2' // 旧版仅本地的进度键，首次加载时迁移进档案
 
 const MODE_META: Record<SweepMode, { label: string; sub: string }> = {
-  'en2zh-choice': { label: '英翻中 · 选择题', sub: '看英文，四选一中文意思' },
+  'en2zh-choice': { label: '英翻中 · 选择题', sub: '看英文，四选一中文意思（多义词多选）' },
   'en2zh-fill': { label: '英翻中 · 填空题', sub: '看英文，写中文意思' },
   'zh2en-choice': { label: '中翻英 · 选择题', sub: '看中文，四选一英文' },
   'zh2en-fill': { label: '中翻英 · 填空题', sub: '看中文，写英文（默写）' },
   combo: { label: '连扫：英翻中 → 中默英', sub: '选择题扫一遍，不会的再默写' },
 }
 
+function senseText(s: { pos: string; zh: string }): string {
+  return s.pos ? `${s.pos} ${s.zh}` : s.zh
+}
+function normSense(s: string): string {
+  return s.trim().toLowerCase()
+}
+
 function buildItems(ds: Dataset): SweepItem[] {
   const items: SweepItem[] = []
   for (const w of ds.words) {
-    const zh = w.senses.map((s) => s.zh).join('；')
+    const senses = w.senses.filter((s) => s.zh && s.zh.trim()).map((s) => ({ pos: s.pos ?? '', zh: s.zh }))
+    const zh = senses.map((s) => s.zh).join('；')
     if (!w.headword || !zh) continue
-    items.push({ key: `w:${w.no}`, kind: 'word', en: w.headword, zh, ipa: w.ipa, stars: w.stars })
+    items.push({ key: `w:${w.no}`, kind: 'word', en: w.headword, zh, ipa: w.ipa, stars: w.stars, senses })
   }
   for (const p of ds.phrases) {
     if (!p.headword || !p.meaning) continue
-    items.push({ key: `p:${p.no}`, kind: 'phrase', en: p.headword, zh: p.meaning, ipa: null, stars: p.stars })
+    items.push({
+      key: `p:${p.no}`, kind: 'phrase', en: p.headword, zh: p.meaning, ipa: null, stars: p.stars,
+      senses: [{ pos: p.pos ?? '', zh: p.meaning }],
+    })
   }
   return items
 }
@@ -71,7 +64,7 @@ function shuffle<T>(arr: T[]): T[] {
   return a
 }
 
-function loadState(): SweepState | null {
+function loadLegacyState(): SweepState | null {
   try {
     const raw = localStorage.getItem(STORE_KEY)
     if (!raw) return null
@@ -124,25 +117,50 @@ function Speaker({ word, big = false }: { word: string; big?: boolean }) {
 
 export default function Sweep({ ds }: { ds: Dataset }) {
   const profile = useProfile((s) => s.profile)
+  const setSweep = useProfile((s) => s.setSweep)
   const reduce = useReducedMotion()
   const items = useMemo(() => buildItems(ds), [ds])
   const itemByKey = useMemo(() => new Map(items.map((it) => [it.key, it])), [items])
 
-  const [state, setState] = useState<SweepState>(() => loadState() ?? freshState())
-  const [setupScope, setSetupScope] = useState<Scope>(() => (loadState()?.scope ?? 'word'))
-  const [setupMode, setSetupMode] = useState<SweepMode>(() => (loadState()?.mode ?? 'en2zh-choice'))
+  const state: SweepState = profile.sweep ?? freshState()
+  const [setupScope, setSetupScope] = useState<SweepScope>(() => (profile.sweep ?? loadLegacyState())?.scope ?? 'word')
+  const [setupMode, setSetupMode] = useState<SweepMode>(() => (profile.sweep ?? loadLegacyState())?.mode ?? 'en2zh-choice')
 
   const [picked, setPicked] = useState<number | null>(null)
+  const [multiSel, setMultiSel] = useState<number[]>([])
   const [result, setResult] = useState<'right' | 'wrong' | 'unsure' | null>(null)
   const [fillInput, setFillInput] = useState('')
   const [fillGrade, setFillGrade] = useState<Grade | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const autoTimer = useRef<number | undefined>(undefined)
 
-  // 持久化
+  // 一次性迁移：旧版 localStorage 进度 → 档案（随后随云端同步到其他设备）
+  // 旧版队列是洗牌的：已答部分保持不动，剩余题目按词表顺序重排
+  const migrated = useRef(false)
   useEffect(() => {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)) } catch { /* 忽略 */ }
-  }, [state])
+    if (migrated.current) return
+    migrated.current = true
+    try {
+      if (!profile.sweep) {
+        const legacy = loadLegacyState()
+        if (legacy) {
+          const order = new Map(items.map((it, i) => [it.key, i]))
+          const head = legacy.queue.slice(0, legacy.idx)
+          const seen = new Set<string>()
+          const tail = legacy.queue.slice(legacy.idx)
+            .filter((k) => (seen.has(k) ? false : (seen.add(k), true)))
+            .sort((a, b) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity))
+          setSweep({ ...legacy, queue: [...head, ...tail] })
+        }
+      }
+      localStorage.removeItem(STORE_KEY)
+    } catch { /* 忽略 */ }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const updateSweep = (fn: (s: SweepState) => SweepState) => {
+    const cur = useProfile.getState().profile.sweep ?? freshState()
+    setSweep(fn(cur))
+  }
 
   const cur = state.stage === 'run' || state.stage === 'dictation'
     ? itemByKey.get(state.queue[state.idx] ?? '') ?? null
@@ -153,10 +171,12 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     : state.mode === 'combo' ? 'en2zh-choice' : state.mode
   const isChoice = mode === 'en2zh-choice' || mode === 'zh2en-choice'
   const dir: 'en2zh' | 'zh2en' = mode === 'zh2en-choice' || mode === 'zh2en-fill' ? 'zh2en' : 'en2zh'
+  // 多义词（多个词性/义项）：英翻中选择题改成多选，全部义项都要选对
+  const isMulti = mode === 'en2zh-choice' && (cur?.senses.length ?? 0) > 1
 
   // 换题时清掉临时状态
   useEffect(() => {
-    setPicked(null); setResult(null); setFillInput(''); setFillGrade(null)
+    setPicked(null); setMultiSel([]); setResult(null); setFillInput(''); setFillGrade(null)
     window.clearTimeout(autoTimer.current)
     if ((state.stage === 'run' || state.stage === 'dictation') && cur) {
       if (dir === 'en2zh') speak(cur.en)
@@ -165,19 +185,31 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     return () => window.clearTimeout(autoTimer.current)
   }, [state.stage, state.idx, cur?.key]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 选择题选项：正确项 + 3 个同类型干扰项
+  // 选择题选项：正确项（多义词 = 全部义项）+ 3 个同类型干扰项
   const options = useMemo(() => {
-    if (!cur || !isChoice) return []
+    if (!cur || !isChoice) return [] as { text: string; correct: boolean }[]
     if (dir === 'en2zh') {
-      const pool = items.filter((it) => it.kind === cur.kind && it.zh !== cur.zh)
+      const correct = isMulti
+        ? cur.senses.map((s) => ({ text: senseText(s), correct: true }))
+        : [{ text: cur.zh, correct: true }]
+      const seen = new Set(correct.map((o) => normSense(o.text)))
       const out: string[] = []
-      const seen = new Set<string>([cur.zh])
-      for (const it of shuffle(pool)) {
-        if (seen.has(it.zh)) continue
-        seen.add(it.zh); out.push(it.zh)
+      for (const it of shuffle(items)) {
+        if (it.kind !== cur.kind) continue
+        if (isMulti) {
+          for (const s of it.senses) {
+            const t = senseText(s)
+            if (seen.has(normSense(t))) continue
+            seen.add(normSense(t)); out.push(t)
+            if (out.length >= 3) break
+          }
+        } else {
+          if (seen.has(normSense(it.zh))) continue
+          seen.add(normSense(it.zh)); out.push(it.zh)
+        }
         if (out.length >= 3) break
       }
-      return shuffle([{ text: cur.zh, correct: true }, ...out.map((t) => ({ text: t, correct: false }))])
+      return shuffle([...correct, ...out.map((t) => ({ text: t, correct: false }))])
     }
     const pool = items.filter((it) => it.kind === cur.kind && it.en !== cur.en)
     const out: string[] = []
@@ -188,7 +220,7 @@ export default function Sweep({ ds }: { ds: Dataset }) {
       if (out.length >= 3) break
     }
     return shuffle([{ text: cur.en, correct: true }, ...out.map((t) => ({ text: t, correct: false }))])
-  }, [cur, items, isChoice, dir])
+  }, [cur, items, isChoice, isMulti, dir])
 
   const unknownKeys = useMemo(() => {
     const keys: string[] = []
@@ -199,27 +231,27 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     return keys
   }, [items, profile])
 
-  const scopeKeys = (scope: Scope): string[] => {
+  const scopeKeys = (scope: SweepScope): string[] => {
     if (scope === 'word') return items.filter((it) => it.kind === 'word').map((it) => it.key)
     if (scope === 'phrase') return items.filter((it) => it.kind === 'phrase').map((it) => it.key)
     if (scope === 'unknown') return unknownKeys
     return items.map((it) => it.key)
   }
-  const scopeCount = (scope: Scope) => scopeKeys(scope).length
+  const scopeCount = (scope: SweepScope) => scopeKeys(scope).length
 
-  /* ── 开始 ── */
-  const startKeys = (keys: string[], m: SweepMode, scope: Scope) => {
+  /* ── 开始（按词表顺序排队，不洗牌） ── */
+  const startKeys = (keys: string[], m: SweepMode, scope: SweepScope) => {
     if (keys.length === 0) return
-    setState({
+    setSweep({
       ...freshState(),
       stage: 'run',
       mode: m,
       scope,
-      queue: shuffle(keys),
+      queue: [...keys],
       total: keys.length,
     })
   }
-  const start = (scope: Scope, m: SweepMode) => startKeys(scopeKeys(scope), m, scope)
+  const start = (scope: SweepScope, m: SweepMode) => startKeys(scopeKeys(scope), m, scope)
   const restartAll = () => start(state.scope, state.mode)
   const restartRemaining = () => {
     const keys = state.wrongSet.filter((k) => itemByKey.has(k))
@@ -227,13 +259,18 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     // combo 的剩余词是默写没拿下的 → 直接进中默英
     startKeys(keys, state.mode === 'combo' ? 'zh2en-fill' : state.mode, state.scope)
   }
+  const backToSetup = () => {
+    setSetupScope(state.scope)
+    setSetupMode(state.mode)
+    setSweep(freshState())
+  }
 
   /* ── 记录一次作答 ── */
   const recordResult = (r: 'right' | 'wrong' | 'unsure') => {
     if (!cur) return
     const key = cur.key
     const isCombo = state.mode === 'combo' && state.stage === 'run'
-    setState((s) => {
+    updateSweep((s) => {
       const next = { ...s }
       if (r === 'right') {
         next.right = s.right + 1
@@ -253,7 +290,7 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     })
   }
 
-  /* ── 选择题作答 ── */
+  /* ── 单选题作答 ── */
   const answerChoice = (i: number | null) => {
     if (!cur || result) return
     const r: 'right' | 'wrong' | 'unsure' = i === null ? 'unsure' : options[i]?.correct ? 'right' : 'wrong'
@@ -261,6 +298,23 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     setResult(r)
     recordResult(r)
     if (r === 'right') autoTimer.current = window.setTimeout(() => advance(), 550)
+  }
+
+  /* ── 多选题作答（多义词）：勾选全部义项后提交 ── */
+  const toggleMulti = (i: number) => {
+    if (!cur || result) return
+    setMultiSel((sel) => (sel.includes(i) ? sel.filter((x) => x !== i) : [...sel, i]))
+  }
+  const answerMulti = (ok: boolean | null) => {
+    if (!cur || result) return
+    const r: 'right' | 'wrong' | 'unsure' = ok === null ? 'unsure' : ok ? 'right' : 'wrong'
+    setResult(r)
+    recordResult(r)
+    if (r === 'right') autoTimer.current = window.setTimeout(() => advance(), 600)
+  }
+  const submitMulti = () => {
+    if (!cur || result || multiSel.length === 0) return
+    answerMulti(options.every((o, i) => (o.correct ? multiSel.includes(i) : !multiSel.includes(i))))
   }
 
   /* ── 填空题作答 ── */
@@ -282,12 +336,12 @@ export default function Sweep({ ds }: { ds: Dataset }) {
 
   /* ── 推进到下一题 ── */
   const advance = () => {
-    setPicked(null); setResult(null); setFillInput(''); setFillGrade(null)
-    setState((s) => {
+    setPicked(null); setMultiSel([]); setResult(null); setFillInput(''); setFillGrade(null)
+    updateSweep((s) => {
       const next = { ...s, idx: s.idx + 1 }
       if (next.idx >= next.queue.length) {
         if (s.stage === 'run' && s.mode === 'combo') {
-          const dictQueue = shuffle(s.wrongSet)
+          const dictQueue = [...s.wrongSet]
           if (dictQueue.length === 0) {
             next.stage = 'done'
           } else {
@@ -317,14 +371,14 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     setFillGrade(g)
     const key = cur.key
     if (g !== 'wrong') {
-      setState((s) => ({
+      updateSweep((s) => ({
         ...s,
         dictRight: s.dictRight + 1,
         wrongSet: s.wrongSet.filter((k) => k !== key),
       }))
       autoTimer.current = window.setTimeout(() => advance(), 600)
     } else {
-      setState((s) => {
+      updateSweep((s) => {
         const next = { ...s }
         next.dictWrongTotal = s.dictWrongTotal + 1
         const tries = (next.retry[key] ?? 0) + 1
@@ -336,12 +390,20 @@ export default function Sweep({ ds }: { ds: Dataset }) {
     }
   }
 
-  /* ── 键盘：选择题 1-4 选项，空格/0 不清楚 ── */
+  /* ── 键盘：单选 1-4 / 空格不清楚；多选 1-9 勾选 / 回车提交；0 不清楚 ── */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (state.stage !== 'run' || !isChoice || result) return
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (isMulti) {
+        if (e.key >= '1' && e.key <= '9') {
+          const i = Number(e.key) - 1
+          if (i < options.length) toggleMulti(i)
+        } else if (e.key === 'Enter') { e.preventDefault(); submitMulti() }
+        else if (e.key === '0') { e.preventDefault(); answerMulti(null) }
+        return
+      }
       if (e.key >= '1' && e.key <= '4') answerChoice(Number(e.key) - 1)
       else if (e.key === '0' || e.key === ' ') { e.preventDefault(); answerChoice(null) }
     }
@@ -352,7 +414,7 @@ export default function Sweep({ ds }: { ds: Dataset }) {
   /* ─────────────────────────── 渲染 ─────────────────────────── */
 
   if (state.stage === 'setup') {
-    const scopeOpts: Array<{ v: Scope; label: string; n: number }> = [
+    const scopeOpts: Array<{ v: SweepScope; label: string; n: number }> = [
       { v: 'word', label: '单词', n: scopeCount('word') },
       { v: 'phrase', label: '词组', n: scopeCount('phrase') },
       { v: 'all', label: '全部词条', n: scopeCount('all') },
@@ -365,7 +427,7 @@ export default function Sweep({ ds }: { ds: Dataset }) {
           <div>
             <div className="eyebrow">BRUTE FORCE SWEEP</div>
             <h1>暴力清扫。</h1>
-            <p>选好范围和模式，扫到会为止。错题自动重来。</p>
+            <p>选好范围和模式，扫到会为止。按词表顺序出题，进度自动同步到手机接着扫。</p>
           </div>
         </div>
         <div className="sweep-setup card">
@@ -418,7 +480,7 @@ export default function Sweep({ ds }: { ds: Dataset }) {
         <div className="card sweep-done">
           <div className="sweep-done-stats">
             <div><b>{state.total}</b><span>总题数</span></div>
-            <div><b>{combo ? state.right : state.right}</b><span>答对</span></div>
+            <div><b>{state.right}</b><span>答对</span></div>
             <div><b>{state.wrong + state.unsure}</b><span>错 / 不清楚</span></div>
             {combo
               ? <div><b>{state.dictRight}</b><span>默写拿下</span></div>
@@ -449,7 +511,7 @@ export default function Sweep({ ds }: { ds: Dataset }) {
               <p className="sweep-done-clear">全部拿下，一个不剩。</p>
               <div className="sweep-done-actions">
                 <button className="push" onClick={restartAll}>再来一轮</button>
-                <button className="push push-ghost" onClick={() => setState(freshState())}>换模式</button>
+                <button className="push push-ghost" onClick={backToSetup}>换模式</button>
               </div>
             </>
           )}
@@ -464,7 +526,7 @@ export default function Sweep({ ds }: { ds: Dataset }) {
       <div className="sweep-page">
         <div className="card sweep-done">
           <p>找不到题目了。</p>
-          <button className="push" onClick={() => setState(freshState())}>回到开始</button>
+          <button className="push" onClick={backToSetup}>回到开始</button>
         </div>
       </div>
     )
@@ -485,6 +547,9 @@ export default function Sweep({ ds }: { ds: Dataset }) {
   ) : (
     <div className="sweep-zh">{cur.zh}</div>
   )
+
+  const multiMissed = isMulti ? options.filter((o, i) => o.correct && !multiSel.includes(i)).length : 0
+  const multiExtra = isMulti ? options.filter((o, i) => !o.correct && multiSel.includes(i)).length : 0
 
   return (
     <div className="sweep-page">
@@ -507,29 +572,44 @@ export default function Sweep({ ds }: { ds: Dataset }) {
 
         {isChoice ? (
           <>
-            <div className="sweep-prompt">{dir === 'en2zh' ? '它的意思是？' : '英文是？'}</div>
+            <div className="sweep-prompt">
+              {dir === 'en2zh' ? (isMulti ? '选出它的全部意思（多选）' : '它的意思是？') : '英文是？'}
+            </div>
             <div className="sweep-options">
               {options.map((opt, i) => {
+                const on = isMulti ? multiSel.includes(i) : picked === i
                 let cls = 'sweep-opt'
+                if (isMulti && on) cls += ' on'
                 if (result) {
                   if (opt.correct) cls += ' right'
-                  else if (picked === i) cls += ' wrong'
+                  else if (on) cls += ' wrong'
                   else cls += ' dim'
                 }
                 return (
-                  <button key={i} className={cls} disabled={!!result} onClick={() => answerChoice(i)}>
+                  <button key={i} className={cls} disabled={!!result}
+                    onClick={() => (isMulti ? toggleMulti(i) : answerChoice(i))}>
                     <span className="sweep-opt-key">{i + 1}</span>
                     <span>{opt.text}</span>
+                    {isMulti && <span className="sweep-opt-box" aria-hidden="true">{on ? '✓' : ''}</span>}
                   </button>
                 )
               })}
             </div>
             {result ? (
               <div className={`sweep-feedback ${result === 'right' ? 'right' : 'wrong'}`}>
-                {result === 'right' ? '✓ 对了' : result === 'unsure' ? '— 不清楚，记下了' : '✗ 选错了'}
+                {result === 'right' ? (isMulti ? '✓ 全选对了' : '✓ 对了')
+                  : result === 'unsure' ? '— 不清楚，记下了'
+                  : isMulti ? `✗ 漏选 ${multiMissed} 个，多选 ${multiExtra} 个` : '✗ 选错了'}
                 {result !== 'right' && (
                   <button className="push sweep-next" onClick={advance}>下一题</button>
                 )}
+              </div>
+            ) : isMulti ? (
+              <div className="sweep-unsure-row">
+                <button className="push sweep-next" disabled={multiSel.length === 0} onClick={submitMulti}>
+                  提交（回车）
+                </button>
+                <button className="sweep-unsure" onClick={() => answerMulti(null)}>不清楚（0）</button>
               </div>
             ) : (
               <div className="sweep-unsure-row">

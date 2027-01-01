@@ -21,6 +21,7 @@ export interface UnifiedPreferences {
   dailyQuota: UserProfile['dailyQuota']
   createdAt?: number
   entryMetadata?: Record<string, Omit<EntryProgress, 'dims'>>
+  sweep?: UserProfile['sweep']
 }
 
 export interface MigrationSnapshot {
@@ -94,7 +95,7 @@ export function mapEnglishProfile(profile: UserProfile, contentVersion: string, 
   return {
     preferences: {
       name: profile.name, goals: profile.goals, dailyQuota: profile.dailyQuota,
-      createdAt: profile.createdAt, entryMetadata,
+      createdAt: profile.createdAt, entryMetadata, sweep: profile.sweep,
     },
     learningStates,
     source: 'english-profile',
@@ -149,5 +150,6 @@ export function restoreMigratedProfile(
     dailyQuota: preferences.dailyQuota,
     createdAt: preferences.createdAt ?? defaults.createdAt,
     progress, sentenceProgress, chineseProgress,
+    sweep: preferences.sweep ?? defaults.sweep,
   }
 }

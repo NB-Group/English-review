@@ -124,12 +124,34 @@ export interface EntryProgress {
   lastSeenAt?: number // 最近一次进入学习卡片的时间
 }
 
+export type SweepMode = 'en2zh-choice' | 'en2zh-fill' | 'zh2en-choice' | 'zh2en-fill' | 'combo'
+export type SweepScope = 'all' | 'word' | 'phrase' | 'unknown'
+
+/** 暴力清扫进度（随档案云同步，多端接续） */
+export interface SweepState {
+  stage: 'setup' | 'run' | 'dictation' | 'done'
+  mode: SweepMode
+  scope: SweepScope
+  queue: string[]
+  idx: number
+  total: number
+  right: number
+  wrong: number
+  unsure: number
+  retry: Record<string, number>
+  wrongSet: string[]
+  dictTotal: number
+  dictRight: number
+  dictWrongTotal: number
+}
+
 export interface UserProfile {
   name: string
   goals: GoalRule[]
   progress: Record<string, EntryProgress> // key: "w:598" / "p:22"
   sentenceProgress: Record<string, Partial<Record<Dim, FsrsState>>> // key: sentence id
   chineseProgress?: Record<string, ChineseCardState>
+  sweep?: SweepState
   dailyQuota: { triage: number; spotcheck: number; newWords: number }
   createdAt: number
 }

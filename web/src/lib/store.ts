@@ -6,6 +6,7 @@ import type {
   EntryProgress,
   GoalLevel,
   GoalRule,
+  SweepState,
   TriageVerdict,
   UserProfile,
 } from '../types'
@@ -35,6 +36,7 @@ interface ProfileState {
   clearTriage: (key: string) => void
   answer: (key: string, dim: Dim, r: Rating) => void
   setChineseCardState: (key: string, state: ChineseCardState) => void
+  setSweep: (sweep: SweepState) => void
   resetProfile: () => void
 }
 
@@ -131,6 +133,9 @@ export const useProfile = create<ProfileState>()(
             chineseProgress: { ...(s.profile.chineseProgress ?? {}), [key]: state },
           },
         })),
+
+      setSweep: (sweep) =>
+        set((s) => ({ profile: { ...s.profile, sweep } })),
 
       resetProfile: () => set({ profile: emptyProfile(get().profile.name) }),
     }),
