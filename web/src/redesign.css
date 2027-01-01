@@ -150,3 +150,10 @@
 .sweep-done-actions{display:flex;gap:12px;margin-top:22px;flex-wrap:wrap}
 .sweep-done-clear{font-size:14px;color:#456d4c;margin:22px 0 0}
 @media(max-width:800px){.sweep-card{padding:24px 20px}.sweep-word{font-size:40px}.sweep-done-stats{grid-template-columns:repeat(2,1fr)}.sweep-setup-row{flex-direction:column;align-items:flex-start}}
+
+/* 暴力清扫：模式选择 */
+.sweep-setup-section{margin-bottom:18px}
+.sweep-setup-label{font-size:11px;letter-spacing:2px;color:#8b9a83;margin-bottom:10px}
+.sweep-setup-hint{font-size:12px;color:#8b9a83;margin-top:10px}
+.sweep-start-row{display:flex;justify-content:flex-end;margin-top:22px}
+.sweep-done-mode{font-size:12px;color:#8b9a83;margin-top:16px}
