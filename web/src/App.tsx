@@ -6,6 +6,7 @@ import PracticeLauncher from './views/PracticeLauncher'
 import ProductLibrary from './views/ProductLibrary'
 import PracticeSession from './views/PracticeSession'
 import Goals from './views/Goals'
+import Sweep from './views/Sweep'
 import { parsePracticeRequest } from './lib/product-types'
 import ProductProgress from './views/ProductProgress'
 import { AccountGate, AccountChip } from './views/AccountGate'
@@ -16,6 +17,7 @@ const SupabaseStudyGate = lazy(() => import('./views/SupabaseStudyGate'))
 const nav = [
   ['/today', '今天', '◷'],
   ['/practice', '专项训练', '↗'],
+  ['/sweep', '暴力清扫', '✦'],
   ['/library', '内容库', '▤'],
   ['/progress', '进度', '◎'],
   ['/settings', '设置', '⚙'],
@@ -84,6 +86,7 @@ function StudyWorkspace() {
                 <Route path="/" element={<Navigate to="/today" replace />} />
                 <Route path="/today" element={<ProductToday ds={ds} />} />
                 <Route path="/practice" element={<PracticeRoute ds={ds} />} />
+                <Route path="/sweep" element={<Sweep ds={ds} />} />
                 <Route path="/library" element={<ProductLibrary ds={ds} />} />
                 <Route path="/study" element={<Navigate to="/practice?subject=english&scope=today" replace />} />
                 <Route path="/chinese" element={<Navigate to="/practice?subject=chinese&scope=today" replace />} />
